@@ -1,0 +1,125 @@
+import sqlite3
+import yfinance as yf
+import tkinter as tk
+from tkinter import ttk, messagebox
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = "companies.db"
+
+# --------------------------
+# Hilfsfunktionen
+# --------------------------
+def get_all_company_names():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT name FROM companies ORDER BY name ASC")
+    names = [row[0] for row in c.fetchall()]
+    conn.close()
+    return names
+
+def get_symbol_for_name(name):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT symbol FROM companies WHERE name=?", (name,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+# --------------------------
+# GUI-Klasse
+# --------------------------
+class CompanyApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("📈 Deutsches Börsen-Dashboard")
+        self.root.geometry("1000x700")
+
+        tk.Label(root, text="🔍 Firma suchen:", font=("Arial", 12, "bold")).pack(pady=5)
+        self.search_var = tk.StringVar()
+        self.entry = ttk.Entry(root, textvariable=self.search_var, width=60)
+        self.entry.pack()
+        self.entry.bind("<KeyRelease>", self.on_keyrelease)
+
+        self.listbox = tk.Listbox(root, width=60)
+        self.listbox.pack()
+        self.listbox.bind("<<ListboxSelect>>", self.on_listbox_select)
+
+        self.financial_text = tk.Text(root, height=12, width=110, bg="#f9f9f9", font=("Consolas", 10))
+        self.financial_text.pack(pady=10)
+
+        self.fig, self.ax = plt.subplots(figsize=(9, 4))
+        self.canvas = FigureCanvasTkAgg(self.fig, master=root)
+        self.canvas.get_tk_widget().pack()
+
+        self.company_names = get_all_company_names()
+
+    # --------------------------
+    # Autovervollständigung
+    # --------------------------
+    def on_keyrelease(self, event):
+        value = self.search_var.get().strip().lower()
+        self.listbox.delete(0, tk.END)
+        if not value:
+            return
+        for name in self.company_names:
+            if name.lower().startswith(value):  # nur Firmen, die *mit* dem Text beginnen
+                self.listbox.insert(tk.END, name)
+
+    def on_listbox_select(self, event):
+        if not self.listbox.curselection():
+            return
+        name = self.listbox.get(self.listbox.curselection()[0])
+        self.search_var.set(name)
+        self.listbox.delete(0, tk.END)
+        self.show_financials(name)
+
+    # --------------------------
+    # Finanzdaten + Diagramm
+    # --------------------------
+    def show_financials(self, name):
+        symbol = get_symbol_for_name(name)
+        if not symbol:
+            self.financial_text.delete(1.0, tk.END)
+            self.financial_text.insert(tk.END, f"❌ Keine Symbol für '{name}' gefunden.")
+            return
+
+        try:
+            ticker = yf.Ticker(symbol)
+            info = ticker.info
+
+            text = (
+                f"Name: {info.get('shortName', name)}\n"
+                f"Symbol: {symbol}\n"
+                f"Währung: {info.get('currency', 'N/A')}\n"
+                f"Aktueller Preis: {info.get('currentPrice', 'N/A')}\n"
+                f"Marktwert: {info.get('marketCap', 'N/A')}\n"
+            )
+            self.financial_text.delete(1.0, tk.END)
+            self.financial_text.insert(tk.END, text)
+
+            hist = ticker.history(period="1mo")
+            if not hist.empty:
+                self.ax.clear()
+                hist["Close"].plot(ax=self.ax)
+                self.ax.set_title(f"{name} – Kursverlauf (1 Monat)")
+                self.ax.set_xlabel("Datum")
+                self.ax.set_ylabel("Preis")
+                self.fig.autofmt_xdate()
+                self.canvas.draw()
+            else:
+                self.ax.clear()
+                self.ax.text(0.5, 0.5, "Keine Kursdaten verfügbar", ha="center", va="center")
+                self.canvas.draw()
+
+        except Exception as e:
+            self.financial_text.delete(1.0, tk.END)
+            self.financial_text.insert(tk.END, f"❌ Fehler beim Laden der Daten:\n{e}")
+
+# --------------------------
+# Hauptprogramm
+# --------------------------
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = CompanyApp(root)
+    root.mainloop()

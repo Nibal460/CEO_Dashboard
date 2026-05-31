@@ -1,0 +1,24 @@
+# check_db.py
+import sqlite3
+
+conn = sqlite3.connect("companies.db")
+c = conn.cursor()
+
+print("📂 Tabellen in DB:")
+tables = c.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+print(tables)
+
+if not tables:
+    print("⚠️ Keine Tabellen gefunden. Bitte erst import_companies.py ausführen.")
+else:
+    print("\n📊 Erste 10 Zeilen aus stock_data:")
+    rows = c.execute("SELECT * FROM stock_data LIMIT 10").fetchall()
+    for r in rows:
+        print(r)
+
+    print("\n🏢 Firmen in DB:")
+    firms = c.execute("SELECT DISTINCT company FROM stock_data").fetchall()
+    for f in firms:
+        print("-", f[0])
+
+conn.close()

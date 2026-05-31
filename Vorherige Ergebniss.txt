@@ -1,0 +1,16 @@
+Ergebnis
+
+Oben: Tabelle mit Rohdaten
+
+Mitte: Tabs mit Diagrammen (Umsatz, Gewinn, Kunden)
+
+Unten: KPIs + automatische Analyse
+
+👉 Nächster Schritt (wenn du willst):
+Wir können Export-Funktionen einbauen, z. B.
+
+KPIs und Analyse als PDF oder Excel speichern
+
+Diagramme als PNG exportieren
+
+Möchtest du, dass ich dir das als nächstes einbaue?

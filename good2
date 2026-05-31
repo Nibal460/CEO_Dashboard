@@ -1,0 +1,165 @@
+import pandas as pd
+import sqlite3
+import os
+import tkinter as tk
+from tkinter import ttk, messagebox
+import yfinance as yf
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = "companies.db"
+EXCEL_FILE = "companies_list.xlsx"
+
+# ===============================
+# 1️⃣ Excel -> Datenbank importieren
+# ===============================
+if os.path.exists(DB_FILE):
+    os.remove(DB_FILE)
+
+conn = sqlite3.connect(DB_FILE)
+c = conn.cursor()
+c.execute("""
+CREATE TABLE companies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    isin TEXT NOT NULL,
+    ticker TEXT
+)
+""")
+
+# Excel-Datei laden
+df = pd.read_excel(EXCEL_FILE, sheet_name="Prime Standard", header=None)
+
+# Suche die Zeile mit den Spaltenüberschriften
+header_row = None
+for i, row in df.iterrows():
+    if "ISIN" in row.values and "Company" in row.values:
+        header_row = i
+        break
+
+if header_row is not None:
+    df.columns = df.iloc[header_row]
+    df = df[header_row + 1 :]
+    df = df[['Company', 'ISIN']].dropna()
+    df.columns = ['name', 'isin']
+else:
+    print("❌ Konnte Name- oder ISIN-Spalte nicht finden!")
+    df = pd.DataFrame(columns=['name', 'isin'])
+
+# Einfache Yahoo-Ticker-Erkennung (für Deutschland meist .DE)
+firms = []
+for _, row in df.iterrows():
+    name = str(row["name"]).strip()
+    isin = str(row["isin"]).strip()
+
+    # Versuche ein plausibles Symbol zu erraten
+    base = name.split()[0].replace(",", "").replace(".", "")
+    candidates = [base + ".DE", base + ".PA", base + ".AS", base + ".F", base]
+
+    found_symbol = None
+    for symbol in candidates:
+        try:
+            data = yf.Ticker(symbol).history(period="1mo")
+            if not data.empty:
+                found_symbol = symbol
+                break
+        except Exception:
+            continue
+
+    firms.append((name, isin, found_symbol or ""))
+
+c.executemany("INSERT INTO companies (name, isin, ticker) VALUES (?, ?, ?)", firms)
+conn.commit()
+conn.close()
+
+print(f"✅ {len(firms)} Firmen in die Datenbank geschrieben.")
+
+
+# ===============================
+# 2️⃣ Tkinter-GUI
+# ===============================
+def show_financials():
+    name = combo.get().strip()
+    if not name:
+        messagebox.showwarning("Fehler", "Bitte einen Firmennamen auswählen.")
+        return
+
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT isin, ticker FROM companies WHERE name LIKE ?", (f"%{name}%",))
+    row = c.fetchone()
+    conn.close()
+
+    if not row:
+        messagebox.showerror("Nicht gefunden", f"Keine ISIN für '{name}' gefunden.")
+        return
+
+    isin, ticker = row
+
+    if not ticker:
+        messagebox.showerror("Fehler", f"Kein Yahoo-Ticker für {name} gefunden.")
+        return
+
+    try:
+        stock = yf.Ticker(ticker)
+        info = stock.info
+        hist = stock.history(period="6mo")
+    except Exception as e:
+        messagebox.showerror("Fehler", f"Konnte Finanzdaten für {name} nicht laden:\n{e}")
+        return
+
+    if hist.empty:
+        messagebox.showerror("Fehler", f"Keine Kursdaten für {name} gefunden.")
+        return
+
+    # Info-Text anzeigen
+    info_text.delete("1.0", tk.END)
+    info_text.insert(tk.END, f"Name: {name}\n")
+    info_text.insert(tk.END, f"ISIN: {isin}\n")
+    info_text.insert(tk.END, f"Ticker: {ticker}\n\n")
+    info_text.insert(tk.END, f"Marktkap.: {info.get('marketCap', 'N/A')}\n")
+    info_text.insert(tk.END, f"KGV (PE Ratio): {info.get('trailingPE', 'N/A')}\n")
+    info_text.insert(tk.END, f"Dividendenrendite: {info.get('dividendYield', 'N/A')}\n")
+
+    # Plot
+    for widget in plot_frame.winfo_children():
+        widget.destroy()
+
+    fig, ax = plt.subplots(figsize=(6, 3), dpi=100)
+    ax.plot(hist.index, hist["Close"], label="Kurs")
+    ax.set_title(f"Kursverlauf: {name}")
+    ax.set_xlabel("Datum")
+    ax.set_ylabel("Kurs (€)")
+    ax.legend()
+    ax.grid(True)
+
+    canvas = FigureCanvasTkAgg(fig, master=plot_frame)
+    canvas.draw()
+    canvas.get_tk_widget().pack()
+
+
+# ===============================
+# 3️⃣ GUI-Fenster starten
+# ===============================
+root = tk.Tk()
+root.title("📊 Firmen-Dashboard")
+
+tk.Label(root, text="Firma auswählen:", font=("Arial", 12)).pack(pady=5)
+conn = sqlite3.connect(DB_FILE)
+c = conn.cursor()
+c.execute("SELECT name FROM companies ORDER BY name")
+companies = [r[0] for r in c.fetchall()]
+conn.close()
+
+combo = ttk.Combobox(root, values=companies, width=50)
+combo.pack(pady=5)
+
+tk.Button(root, text="Anzeigen", command=show_financials).pack(pady=5)
+
+info_text = tk.Text(root, height=10, width=60)
+info_text.pack(pady=5)
+
+plot_frame = tk.Frame(root)
+plot_frame.pack(pady=5)
+
+root.mainloop()

@@ -1,0 +1,21 @@
+pyinstaller --onefile --noconsole --windowed dashboard.py
+
+pyinstaller --onefile --noconsole --windowed dashboard.py
+
+
+pyinstaller --onefile --windowed --clean dashboard.py
+
+
+.venv\Scripts\activate
+
+
+import pandas as pd
+
+# Pfad zu deiner Excel-Datei
+df = pd.read_excel("companies_list.xlsx")  # oder den genauen Dateinamen eintragen
+
+# Nur die ersten paar Spaltennamen anzeigen
+print(df.columns[:10])
+
+
+

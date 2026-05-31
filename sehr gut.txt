@@ -1,0 +1,562 @@
+def update_tabs(self, ticker_obj, name, symbol_text, info):
+    for fr in self.chart_frames.values():
+        for w in fr.winfo_children():
+            w.destroy()
+
+    # Charts für 3 Monate und 12 Monate
+    periods = {"3 Monate":"3mo","12 Monate":"1y"}
+    for tab_name, p in periods.items():
+        frame = self.chart_frames[tab_name]
+        try:
+            hist = ticker_obj.history(period=p, auto_adjust=True) if ticker_obj else None
+        except Exception:
+            hist = None
+        fig, ax = plt.subplots(figsize=(10,4))
+        ax.set_facecolor("white")
+        fig.patch.set_facecolor("white")
+        ax.grid(True, linestyle="--", alpha=0.4)
+        if hist is not None and not hist.empty:
+            ax.plot(hist.index, hist["Close"], linewidth=2, color="purple")
+            ax.set_title(f"{name} — {tab_name}", fontsize=14, fontweight="bold", color="black")
+        else:
+            ax.text(0.5,0.5,"Keine Daten verfügbar",ha="center",va="center", fontsize=14, color="black")
+            ax.axis("off")
+        fig.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        canvas.draw()
+        self.last_fig = fig
+
+    # Finanzübersicht Tab füllen
+    fin_frame = self.chart_frames["Finanzübersicht"]
+    if not info:
+        ctk.CTkLabel(fin_frame, text="Keine Finanzdaten verfügbar", font=("Arial", 14), text_color="black").pack(pady=20)
+        return
+
+    metrics = {
+        "Umsatz": info.get("totalRevenue"),
+        "EPS": info.get("trailingEps"),
+        "KGV": info.get("trailingPE"),
+        "Free Cashflow": info.get("freeCashflow"),
+        "Debt/Equity": info.get("debtToEquity"),
+    }
+
+    grid = ctk.CTkFrame(fin_frame, fg_color="white")
+    grid.pack(fill="both", expand=True, padx=12, pady=12)
+
+    row = 0
+    col = 0
+    for k, v in metrics.items():
+        card = ctk.CTkFrame(grid, corner_radius=10, fg_color="#f7fafc")
+        card.grid(row=row, column=col, padx=8, pady=8, sticky="nsew")
+        ctk.CTkLabel(card, text=k, font=("Arial", 14, "bold"), text_color="black").pack(pady=(8, 2))
+        display = format_number(v)
+        ctk.CTkLabel(card, text=display, font=("Arial", 13), text_color="black").pack(pady=(0, 8))
+        col += 1
+        if col >= 2:
+            col = 0
+            row += 1
+    for i in range(2):
+        grid.columnconfigure(i, weight=1)
+------------------------
+
+import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import sqlite3
+import yfinance as yf
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = "companies.db"
+CENTER_WIDTH = 900
+SEARCH_HEIGHT = 260
+INFO_HEIGHT = 180
+TABS_HEIGHT = 450  # 25% kürzer
+MAX_AUTOCOMPLETE = 80
+
+# ------------------- Helper Functions ------------------- #
+def get_all_company_names():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT name FROM companies")
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    return [r[0] for r in rows if r and r[0]]
+
+def clean_company_name(raw_name: str) -> str:
+    if not raw_name:
+        return "Unbekannt"
+    s = str(raw_name).strip()
+    suffixes = [" NA O.N.", " NA O.N", " O.N.", " O.N", " N", " I", " L", " P", " A", " B", " NA O.N", " N.A.", "O.N."]
+    for suf in suffixes:
+        if s.endswith(suf):
+            s = s[:-len(suf)].strip()
+    s = " ".join(s.split())
+    if s.endswith("."):
+        s = s[:-1].strip()
+    return s
+
+def format_number(v):
+    if v is None:
+        return "Nicht offiziell veröffentlicht"
+    try:
+        if isinstance(v, (int, float)):
+            return f"{v:,.2f}"
+    except Exception:
+        pass
+    return str(v)
+
+# ------------------- Main App ------------------- #
+class CompanyApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("📊 Company Dashboard")
+        self.geometry("1400x1200")
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.company_names = get_all_company_names()
+        self.last_symbol = None
+        self.last_ticker = None
+        self.last_fig = None
+
+        # ---------- Canvas + Scrollbar ---------- #
+        self.main_canvas = tk.Canvas(self, bg="#2b1238", highlightthickness=0)
+        self.scrollbar = tk.Scrollbar(self, orient="vertical", command=self.main_canvas.yview)
+        self.main_canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.main_canvas.pack(side="left", fill="both", expand=True)
+        self.scroll_frame = ctk.CTkFrame(self.main_canvas, fg_color="transparent")
+        self.scroll_window = self.main_canvas.create_window((0,0), window=self.scroll_frame, anchor="nw")
+        self.scroll_frame.bind("<Configure>", lambda e: self.main_canvas.configure(scrollregion=self.main_canvas.bbox("all")))
+        self.main_canvas.bind("<Configure>", lambda e: self.main_canvas.itemconfig(self.scroll_window, width=e.width))
+
+        # ---------- Gradient Background ---------- #
+        self.gradient_bg = tk.Canvas(self.scroll_frame, width=1400, height=1200, highlightthickness=0)
+        self.gradient_bg.pack(fill="both", expand=True)
+        self.draw_gradient(self.gradient_bg, "#2b1238", "#5e3a7d", "#b88fe5")
+
+        # ---------- Search Box ---------- #
+        self.search_frame = ctk.CTkFrame(self.scroll_frame, corner_radius=12, fg_color="white", width=CENTER_WIDTH, height=SEARCH_HEIGHT)
+        self.search_frame.place(relx=0.5, y=20, anchor="n")
+        self.search_frame.pack_propagate(False)
+        ctk.CTkLabel(self.search_frame, text="🔎 Firma suchen", font=("Arial", 20, "bold")).pack(pady=(12,6))
+        self.search_var = tk.StringVar()
+        self.search_entry = ctk.CTkEntry(self.search_frame, textvariable=self.search_var, placeholder_text="Gib den Anfang des Firmennamens ein...", width=CENTER_WIDTH-60, height=45, font=("Arial",16))
+        self.search_entry.pack(pady=(0,8))
+        self.search_entry.bind("<KeyRelease>", self.on_keyrelease)
+        list_frame = ctk.CTkFrame(self.search_frame, fg_color="#e0d6f5", corner_radius=10)
+        list_frame.pack(fill="both", expand=True, padx=10, pady=6)
+        self.listbox = tk.Listbox(list_frame, font=("Arial",16), height=8, bd=0, highlightthickness=0, activestyle="none")
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8,0), pady=8)
+        self.listbox.bind("<<ListboxSelect>>", self.on_select)
+        sb = tk.Scrollbar(list_frame, command=self.listbox.yview, width=16)
+        sb.pack(side="right", fill="y", pady=8)
+        self.listbox.config(yscrollcommand=sb.set)
+
+        # ---------- Info Box ---------- #
+        self.info_frame = ctk.CTkFrame(self.scroll_frame, corner_radius=12, fg_color="#f0e5ff", width=CENTER_WIDTH, height=INFO_HEIGHT)
+        self.info_frame.place(relx=0.5, y=300, anchor="n")
+        self.info_title = ctk.CTkLabel(self.info_frame, text="Bitte Firma auswählen", font=("Arial", 20, "bold"), text_color="black")
+        self.info_title.pack(pady=(10,5))
+        self.info_sub = ctk.CTkLabel(self.info_frame, text="", font=("Arial",16), text_color="black")
+        self.info_sub.pack(pady=(5,10))
+        self.fin_text = tk.Text(self.info_frame, height=5, bg="#f0e5ff", fg="black", font=("Arial",14))
+        self.fin_text.pack(fill="x", padx=12, pady=5)
+        self.fin_text.config(state="disabled")
+
+        # ---------- Tabs ---------- #
+        self.tabs_frame = ctk.CTkFrame(self.scroll_frame, fg_color="white", width=CENTER_WIDTH+80, height=TABS_HEIGHT)
+        self.tabs_frame.place(relx=0.5, y=INFO_HEIGHT+350, anchor="n")  # Abstand 30px
+        self.tabs_frame.pack_propagate(False)
+        self.tabs = ctk.CTkTabview(self.tabs_frame, width=CENTER_WIDTH+40, height=TABS_HEIGHT, corner_radius=12)
+        self.tabs.pack(pady=(20,0))
+        self.tab_3m = self.tabs.add("3 Monate")
+        self.tab_12m = self.tabs.add("12 Monate")
+        self.tab_fin = self.tabs.add("Finanzübersicht")
+        self.chart_frames = {}
+        for tn, tf in zip(["3 Monate","12 Monate","Finanzübersicht"], [self.tab_3m, self.tab_12m, self.tab_fin]):
+            frame = ctk.CTkFrame(tf, fg_color="white")  # <-- Weiß für Sichtbarkeit
+            frame.pack(fill="both", expand=True, padx=6, pady=6)
+            self.chart_frames[tn] = frame
+
+    # ---------- Gradient Function ---------- #
+    def draw_gradient(self, canvas, color1, color2, color3):
+        width = 1400
+        height = 1200
+        limit = height
+        for i in range(limit):
+            r1,g1,b1 = canvas.winfo_rgb(color1)
+            r2,g2,b2 = canvas.winfo_rgb(color2)
+            r3,g3,b3 = canvas.winfo_rgb(color3)
+            if i < limit//2:
+                r = int(r1 + (r2-r1)*(i/(limit//2)))//256
+                g = int(g1 + (g2-g1)*(i/(limit//2)))//256
+                b = int(b1 + (b2-b1)*(i/(limit//2)))//256
+            else:
+                r = int(r2 + (r3-r2)*((i-limit//2)/(limit//2)))//256
+                g = int(g2 + (g3-g2)*((i-limit//2)/(limit//2)))//256
+                b = int(b2 + (b3-b2)*((i-limit//2)/(limit//2)))//256
+            color = f"#{r:02x}{g:02x}{b:02x}"
+            canvas.create_line(0,i,width,i,fill=color)
+
+    # ---------- Search / Select ---------- #
+    def on_keyrelease(self, event):
+        q = (self.search_var.get() or "").strip().lower()
+        self.listbox.delete(0, tk.END)
+        if not q: return
+        matches = [n for n in self.company_names if n and n.lower().startswith(q)]
+        for name in matches[:MAX_AUTOCOMPLETE]:
+            self.listbox.insert(tk.END, name)
+
+    def on_select(self, event):
+        if not self.listbox.curselection(): return
+        idx = self.listbox.curselection()[0]
+        name = self.listbox.get(idx)
+        self.search_var.set(name)
+        self.listbox.delete(0, tk.END)
+        self.show_company(name)
+
+    # ---------- Show Company Info + Tabs ---------- #
+    def show_company(self, company_name):
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        try:
+            c.execute("SELECT isin FROM companies WHERE name = ?", (company_name,))
+            r = c.fetchone()
+        except Exception:
+            r = None
+        conn.close()
+        if not r:
+            messagebox.showerror("Fehler", "Firma nicht in der Datenbank.")
+            return
+        isin = r[0]
+        try:
+            ticker_obj = yf.Ticker(isin)
+            info = ticker_obj.info or {}
+        except Exception:
+            ticker_obj = None
+            info = {}
+
+        short = clean_company_name(info.get("shortName") or company_name)
+        symbol_text = info.get("symbol") or isin
+        price = info.get("regularMarketPrice") or "N/A"
+        currency = info.get("currency", "N/A")
+        mcap = info.get("marketCap")
+
+        self.info_title.configure(text=short)
+        self.info_sub.configure(text=f"{symbol_text}  •  {currency}  •  {price}")
+
+        self.fin_text.config(state="normal")
+        self.fin_text.delete("1.0","end")
+        self.fin_text.insert("end", f"Name: {short}\n")
+        self.fin_text.insert("end", f"Symbol: {symbol_text}\n")
+        self.fin_text.insert("end", f"Währung: {currency}\n")
+        self.fin_text.insert("end", f"Preis: {price}\n")
+        self.fin_text.insert("end", f"Marktkapitalisierung: {format_number(mcap)}\n")
+        self.fin_text.config(state="disabled")
+
+        self.update_tabs(ticker_obj, short, symbol_text, info)
+
+    def update_tabs(self, ticker_obj, name, symbol_text, info):
+        for fr in self.chart_frames.values():
+            for w in fr.winfo_children():
+                w.destroy()
+        periods = {"3 Monate":"3mo","12 Monate":"1y"}
+        for tab_name, p in periods.items():
+            frame = self.chart_frames[tab_name]
+            try:
+                hist = ticker_obj.history(period=p, auto_adjust=True) if ticker_obj else None
+            except Exception:
+                hist = None
+            fig, ax = plt.subplots(figsize=(10,4))
+            ax.set_facecolor("white")
+            fig.patch.set_facecolor("white")
+            ax.grid(True, linestyle="--", alpha=0.4)
+            if hist is not None and not hist.empty:
+                ax.plot(hist.index, hist["Close"], linewidth=2, color="purple")
+                ax.set_title(f"{name} — {tab_name}", fontsize=14, fontweight="bold", color="black")
+            else:
+                ax.text(0.5,0.5,"Keine Daten verfügbar",ha="center",va="center", fontsize=14, color="black")
+                ax.axis("off")
+            fig.tight_layout()
+            canvas = FigureCanvasTkAgg(fig, master=frame)
+            canvas.get_tk_widget().pack(fill="both", expand=True)
+            canvas.draw()
+            self.last_fig = fig
+
+if __name__=="__main__":
+    app = CompanyApp()
+    app.mainloop()
+----------------------------
+
+import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import sqlite3
+import yfinance as yf
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = "companies.db"
+CENTER_WIDTH = 900
+SEARCH_HEIGHT = 260
+INFO_HEIGHT = 180
+TABS_HEIGHT = 450  # 25% kürzer
+MAX_AUTOCOMPLETE = 80
+
+# ------------------- Helper Functions ------------------- #
+def get_all_company_names():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT name FROM companies")
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    return [r[0] for r in rows if r and r[0]]
+
+def clean_company_name(raw_name: str) -> str:
+    if not raw_name:
+        return "Unbekannt"
+    s = str(raw_name).strip()
+    suffixes = [" NA O.N.", " NA O.N", " O.N.", " O.N", " N", " I", " L", " P", " A", " B", " NA O.N", " N.A.", "O.N."]
+    for suf in suffixes:
+        if s.endswith(suf):
+            s = s[:-len(suf)].strip()
+    s = " ".join(s.split())
+    if s.endswith("."):
+        s = s[:-1].strip()
+    return s
+
+def format_number(v):
+    if v is None:
+        return "Nicht offiziell veröffentlicht"
+    try:
+        if isinstance(v, (int, float)):
+            return f"{v:,.2f}"
+    except Exception:
+        pass
+    return str(v)
+
+# ------------------- Main App ------------------- #
+class CompanyApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("📊 Company Dashboard")
+        self.geometry("1400x1200")
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.company_names = get_all_company_names()
+        self.last_symbol = None
+        self.last_ticker = None
+        self.last_fig = None
+
+        # ---------- Canvas + Scrollbar ---------- #
+        self.main_canvas = tk.Canvas(self, bg="#2b1238", highlightthickness=0)
+        self.scrollbar = tk.Scrollbar(self, orient="vertical", command=self.main_canvas.yview)
+        self.main_canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.main_canvas.pack(side="left", fill="both", expand=True)
+        self.scroll_frame = ctk.CTkFrame(self.main_canvas, fg_color="transparent")
+        self.scroll_window = self.main_canvas.create_window((0,0), window=self.scroll_frame, anchor="nw")
+        self.scroll_frame.bind("<Configure>", lambda e: self.main_canvas.configure(scrollregion=self.main_canvas.bbox("all")))
+        self.main_canvas.bind("<Configure>", lambda e: self.main_canvas.itemconfig(self.scroll_window, width=e.width))
+
+        # ---------- Gradient Background ---------- #
+        self.gradient_bg = tk.Canvas(self.scroll_frame, width=1400, height=1200, highlightthickness=0)
+        self.gradient_bg.pack(fill="both", expand=True)
+        self.draw_gradient(self.gradient_bg, "#2b1238", "#5e3a7d", "#b88fe5")
+
+        # ---------- Search Box ---------- #
+        self.search_frame = ctk.CTkFrame(self.scroll_frame, corner_radius=12, fg_color="white", width=CENTER_WIDTH, height=SEARCH_HEIGHT)
+        self.search_frame.place(relx=0.5, y=20, anchor="n")
+        self.search_frame.pack_propagate(False)
+        ctk.CTkLabel(self.search_frame, text="🔎 Firma suchen", font=("Arial", 20, "bold")).pack(pady=(12,6))
+        self.search_var = tk.StringVar()
+        self.search_entry = ctk.CTkEntry(self.search_frame, textvariable=self.search_var, placeholder_text="Gib den Anfang des Firmennamens ein...", width=CENTER_WIDTH-60, height=45, font=("Arial",16))
+        self.search_entry.pack(pady=(0,8))
+        self.search_entry.bind("<KeyRelease>", self.on_keyrelease)
+        list_frame = ctk.CTkFrame(self.search_frame, fg_color="#e0d6f5", corner_radius=10)
+        list_frame.pack(fill="both", expand=True, padx=10, pady=6)
+        self.listbox = tk.Listbox(list_frame, font=("Arial",16), height=8, bd=0, highlightthickness=0, activestyle="none")
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8,0), pady=8)
+        self.listbox.bind("<<ListboxSelect>>", self.on_select)
+        sb = tk.Scrollbar(list_frame, command=self.listbox.yview, width=16)
+        sb.pack(side="right", fill="y", pady=8)
+        self.listbox.config(yscrollcommand=sb.set)
+
+        # ---------- Info Box ---------- #
+        self.info_frame = ctk.CTkFrame(self.scroll_frame, corner_radius=12, fg_color="#f0e5ff", width=CENTER_WIDTH, height=INFO_HEIGHT)
+        self.info_frame.place(relx=0.5, y=300, anchor="n")
+        self.info_title = ctk.CTkLabel(self.info_frame, text="Bitte Firma auswählen", font=("Arial", 20, "bold"), text_color="black")
+        self.info_title.pack(pady=(10,5))
+        self.info_sub = ctk.CTkLabel(self.info_frame, text="", font=("Arial",16), text_color="black")
+        self.info_sub.pack(pady=(5,10))
+        self.fin_text = tk.Text(self.info_frame, height=5, bg="#f0e5ff", fg="black", font=("Arial",14))
+        self.fin_text.pack(fill="x", padx=12, pady=5)
+        self.fin_text.config(state="disabled")
+
+        # ---------- Tabs ---------- #
+        self.tabs_frame = ctk.CTkFrame(self.scroll_frame, fg_color="white", width=CENTER_WIDTH+80, height=TABS_HEIGHT)
+        self.tabs_frame.place(relx=0.5, y=INFO_HEIGHT+350, anchor="n")  # Abstand 30px
+        self.tabs_frame.pack_propagate(False)
+        self.tabs = ctk.CTkTabview(self.tabs_frame, width=CENTER_WIDTH+40, height=TABS_HEIGHT, corner_radius=12)
+        self.tabs.pack(pady=(20,0))
+        self.tab_3m = self.tabs.add("3 Monate")
+        self.tab_12m = self.tabs.add("12 Monate")
+        self.tab_fin = self.tabs.add("Finanzübersicht")
+        self.chart_frames = {}
+        for tn, tf in zip(["3 Monate","12 Monate","Finanzübersicht"], [self.tab_3m, self.tab_12m, self.tab_fin]):
+            frame = ctk.CTkFrame(tf, fg_color="white")  # <-- Weiß für Sichtbarkeit
+            frame.pack(fill="both", expand=True, padx=6, pady=6)
+            self.chart_frames[tn] = frame
+
+    # ---------- Gradient Function ---------- #
+    def draw_gradient(self, canvas, color1, color2, color3):
+        width = 1400
+        height = 1200
+        limit = height
+        for i in range(limit):
+            r1,g1,b1 = canvas.winfo_rgb(color1)
+            r2,g2,b2 = canvas.winfo_rgb(color2)
+            r3,g3,b3 = canvas.winfo_rgb(color3)
+            if i < limit//2:
+                r = int(r1 + (r2-r1)*(i/(limit//2)))//256
+                g = int(g1 + (g2-g1)*(i/(limit//2)))//256
+                b = int(b1 + (b2-b1)*(i/(limit//2)))//256
+            else:
+                r = int(r2 + (r3-r2)*((i-limit//2)/(limit//2)))//256
+                g = int(g2 + (g3-g2)*((i-limit//2)/(limit//2)))//256
+                b = int(b2 + (b3-b2)*((i-limit//2)/(limit//2)))//256
+            color = f"#{r:02x}{g:02x}{b:02x}"
+            canvas.create_line(0,i,width,i,fill=color)
+
+    # ---------- Search / Select ---------- #
+    def on_keyrelease(self, event):
+        q = (self.search_var.get() or "").strip().lower()
+        self.listbox.delete(0, tk.END)
+        if not q: return
+        matches = [n for n in self.company_names if n and n.lower().startswith(q)]
+        for name in matches[:MAX_AUTOCOMPLETE]:
+            self.listbox.insert(tk.END, name)
+
+    def on_select(self, event):
+        if not self.listbox.curselection(): return
+        idx = self.listbox.curselection()[0]
+        name = self.listbox.get(idx)
+        self.search_var.set(name)
+        self.listbox.delete(0, tk.END)
+        self.show_company(name)
+
+    # ---------- Show Company Info + Tabs ---------- #
+    def show_company(self, company_name):
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        try:
+            c.execute("SELECT isin FROM companies WHERE name = ?", (company_name,))
+            r = c.fetchone()
+        except Exception:
+            r = None
+        conn.close()
+        if not r:
+            messagebox.showerror("Fehler", "Firma nicht in der Datenbank.")
+            return
+        isin = r[0]
+        try:
+            ticker_obj = yf.Ticker(isin)
+            info = ticker_obj.info or {}
+        except Exception:
+            ticker_obj = None
+            info = {}
+
+        short = clean_company_name(info.get("shortName") or company_name)
+        symbol_text = info.get("symbol") or isin
+        price = info.get("regularMarketPrice") or "N/A"
+        currency = info.get("currency", "N/A")
+        mcap = info.get("marketCap")
+
+        self.info_title.configure(text=short)
+        self.info_sub.configure(text=f"{symbol_text}  •  {currency}  •  {price}")
+
+        self.fin_text.config(state="normal")
+        self.fin_text.delete("1.0","end")
+        self.fin_text.insert("end", f"Name: {short}\n")
+        self.fin_text.insert("end", f"Symbol: {symbol_text}\n")
+        self.fin_text.insert("end", f"Währung: {currency}\n")
+        self.fin_text.insert("end", f"Preis: {price}\n")
+        self.fin_text.insert("end", f"Marktkapitalisierung: {format_number(mcap)}\n")
+        self.fin_text.config(state="disabled")
+
+        self.update_tabs(ticker_obj, short, symbol_text, info)
+
+    def update_tabs(self, ticker_obj, name, symbol_text, info):
+    for fr in self.chart_frames.values():
+        for w in fr.winfo_children():
+            w.destroy()
+
+    # Charts für 3 Monate und 12 Monate
+    periods = {"3 Monate":"3mo","12 Monate":"1y"}
+    for tab_name, p in periods.items():
+        frame = self.chart_frames[tab_name]
+        try:
+            hist = ticker_obj.history(period=p, auto_adjust=True) if ticker_obj else None
+        except Exception:
+            hist = None
+        fig, ax = plt.subplots(figsize=(10,4))
+        ax.set_facecolor("white")
+        fig.patch.set_facecolor("white")
+        ax.grid(True, linestyle="--", alpha=0.4)
+        if hist is not None and not hist.empty:
+            ax.plot(hist.index, hist["Close"], linewidth=2, color="purple")
+            ax.set_title(f"{name} — {tab_name}", fontsize=14, fontweight="bold", color="black")
+        else:
+            ax.text(0.5,0.5,"Keine Daten verfügbar",ha="center",va="center", fontsize=14, color="black")
+            ax.axis("off")
+        fig.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        canvas.draw()
+        self.last_fig = fig
+
+    # Finanzübersicht Tab füllen
+    fin_frame = self.chart_frames["Finanzübersicht"]
+    if not info:
+        ctk.CTkLabel(fin_frame, text="Keine Finanzdaten verfügbar", font=("Arial", 14), text_color="black").pack(pady=20)
+        return
+
+    metrics = {
+        "Umsatz": info.get("totalRevenue"),
+        "EPS": info.get("trailingEps"),
+        "KGV": info.get("trailingPE"),
+        "Free Cashflow": info.get("freeCashflow"),
+        "Debt/Equity": info.get("debtToEquity"),
+    }
+
+    grid = ctk.CTkFrame(fin_frame, fg_color="white")
+    grid.pack(fill="both", expand=True, padx=12, pady=12)
+
+    row = 0
+    col = 0
+    for k, v in metrics.items():
+        card = ctk.CTkFrame(grid, corner_radius=10, fg_color="#f7fafc")
+        card.grid(row=row, column=col, padx=8, pady=8, sticky="nsew")
+        ctk.CTkLabel(card, text=k, font=("Arial", 14, "bold"), text_color="black").pack(pady=(8, 2))
+        display = format_number(v)
+        ctk.CTkLabel(card, text=display, font=("Arial", 13), text_color="black").pack(pady=(0, 8))
+        col += 1
+        if col >= 2:
+            col = 0
+            row += 1
+    for i in range(2):
+        grid.columnconfigure(i, weight=1)
+if __name__=="__main__":
+    app = CompanyApp()
+    app.mainloop()
+

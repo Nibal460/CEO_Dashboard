@@ -1,0 +1,7 @@
+Willst du, dass ich dir ein Mini-Skript schreibe (z. B. build.sh oder build.bat), sodass du nur einen Befehl doppelklickst und er macht automatisch:
+
+alte Ordner löschen
+
+neue EXE bauen
+
+frische DB sicherstellen

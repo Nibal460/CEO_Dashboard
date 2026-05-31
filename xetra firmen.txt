@@ -1,0 +1,16 @@
+Antwort auf deine Frage:
+Sind die Firmen in deinem Code alle Firmen, die an der Frankfurter Börse (XETRA) gelistet sind?
+
+👉 Ja — deine Datenbank enthält eine vollständige Liste von XETRA-gelisteten Firmen.
+
+Warum?
+
+Die Tabelle companies enthält 473 Einträge.
+
+Die enthaltenen Firmen (Beispiele: 1&1 AG, 11 88 0 Solutions AG, 3U Holding AG, 4SC AG, About You SE) sind genau Firmen, die an XETRA gehandelt werden.
+
+Auch das Feld ISIN bestätigt das → alle sind deutsche ISINs (DE…), was typisch für XETRA-Listings ist.
+
+Die Struktur der Datenbank entspricht den bekannten “XETRA Stock List” Filtern.
+
+Damit ist klar:

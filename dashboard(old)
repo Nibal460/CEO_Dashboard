@@ -1,0 +1,272 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import sqlite3
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+# Zusatz-Imports
+import os
+import sys
+
+try:
+    import yfinance as yf
+    have_yfinance = True
+except ImportError:
+    have_yfinance = False
+
+# -----------------------------
+# Dynamischer Pfad zur DB (für EXE & Skript)
+# -----------------------------
+BASE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(sys.argv[0])))
+DB_FILE = os.path.join(BASE_DIR, "companies.db")
+
+# -----------------------------
+# DB-Struktur sicherstellen
+# -----------------------------
+def ensure_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS stock_data (
+        company TEXT,
+        ticker TEXT,
+        date TEXT,
+        open REAL,
+        high REAL,
+        low REAL,
+        close REAL,
+        volume INTEGER
+    )
+    ''')
+    conn.commit()
+    conn.close()
+
+# -----------------------------
+# Automatisches Befüllen der DB
+# -----------------------------
+def auto_update_db():
+    """Füllt die DB automatisch beim Start mit aktuellen Daten von yfinance (falls leer)."""
+    if not have_yfinance:
+        print("⚠️ yfinance nicht installiert. Installiere mit: py -m pip install yfinance")
+        return
+
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+
+    # Prüfen ob DB leer ist
+    cur.execute("SELECT COUNT(*) FROM stock_data")
+    count = cur.fetchone()[0]
+
+    if count > 0:
+        print("ℹ️ DB enthält schon Daten – kein Auto-Update nötig.")
+        conn.close()
+        return
+
+    # Firmenliste
+    companies = {
+        "Siemens": "SIE.DE",
+        "SAP": "SAP.DE",
+        "BMW": "BMW.DE",
+        "Allianz": "ALV.DE",
+        "Volkswagen": "VOW3.DE",
+        "Deutsche Bank": "DBK.DE"
+    }
+
+    print("⏳ Starte Auto-Update der DB...")
+    for company, ticker in companies.items():
+        try:
+            data = yf.download(ticker, period="6mo", interval="1d", progress=False, threads=False)
+            if data.empty:
+                continue
+            data = data.reset_index()
+            for _, row in data.iterrows():
+                date_str = row['Date'].strftime("%Y-%m-%d")
+                cur.execute("""
+                INSERT INTO stock_data (company, ticker, date, open, high, low, close, volume)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    company, ticker, date_str,
+                    float(row["Open"]) if not pd.isna(row["Open"]) else None,
+                    float(row["High"]) if not pd.isna(row["High"]) else None,
+                    float(row["Low"]) if not pd.isna(row["Low"]) else None,
+                    float(row["Close"]) if not pd.isna(row["Close"]) else None,
+                    int(row["Volume"]) if not pd.isna(row["Volume"]) else 0
+                ))
+            conn.commit()
+            print(f"✅ {company} erfolgreich hinzugefügt")
+        except Exception as e:
+            print(f"❌ Fehler bei {company}: {e}")
+
+    conn.close()
+    print("✅ Auto-Update abgeschlossen.")
+
+# -----------------------------
+# Datenbank-Abfragen
+# -----------------------------
+def lade_firmen():
+    conn = sqlite3.connect(DB_FILE)
+    df = pd.read_sql("SELECT DISTINCT company FROM stock_data", conn)
+    conn.close()
+    return df["company"].tolist()
+
+def lade_daten(firma):
+    conn = sqlite3.connect(DB_FILE)
+    query = f"SELECT date, open, high, low, close, volume FROM stock_data WHERE company='{firma}' ORDER BY date"
+    df = pd.read_sql(query, conn)
+    conn.close()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.dropna(subset=["date"])
+    return df
+
+# -----------------------------
+# GUI-Logik
+# -----------------------------
+def firma_ausgewaehlt(event=None):
+    firma = combo.get()
+    if not firma:
+        return
+
+    df = lade_daten(firma)
+    if df.empty:
+        messagebox.showwarning("Keine Daten", f"Keine Daten für {firma} gefunden.")
+        return
+
+    # Plot erstellen
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(df["date"], df["close"], marker="o", linestyle="-", label="Close")
+    ax.set_title(f"Kursverlauf von {firma}")
+    ax.set_xlabel("Datum")
+    ax.set_ylabel("Kurs (€)")
+    ax.legend()
+    ax.grid(True)
+
+    # Falls schon ein Canvas existiert → löschen
+    for widget in plot_frame.winfo_children():
+        widget.destroy()
+
+    canvas = FigureCanvasTkAgg(fig, master=plot_frame)
+    canvas.draw()
+    canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    # Tabelle aktualisieren
+    update_table(df)
+
+def update_table(df):
+    for row in tree.get_children():
+        tree.delete(row)
+    for _, row in df.iterrows():
+        tree.insert("", tk.END, values=(
+            row["date"].strftime("%Y-%m-%d"),
+            f"{row['open']:.2f}",
+            f"{row['high']:.2f}",
+            f"{row['low']:.2f}",
+            f"{row['close']:.2f}",
+            int(row["volume"])
+        ))
+
+# -----------------------------
+# Export-Funktionen
+# -----------------------------
+def export_png():
+    firma = combo.get()
+    if not firma:
+        messagebox.showwarning("Fehler", "Bitte zuerst eine Firma auswählen.")
+        return
+    df = lade_daten(firma)
+    if df.empty:
+        return
+    file_path = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG Dateien", "*.png")])
+    if file_path:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(df["date"], df["close"], marker="o", linestyle="-", label="Close")
+        ax.set_title(f"Kursverlauf von {firma}")
+        ax.set_xlabel("Datum")
+        ax.set_ylabel("Kurs (€)")
+        ax.legend()
+        ax.grid(True)
+        fig.savefig(file_path, dpi=300)
+        messagebox.showinfo("Export", f"Diagramm gespeichert unter:\n{file_path}")
+
+def export_csv():
+    firma = combo.get()
+    if not firma:
+        messagebox.showwarning("Fehler", "Bitte zuerst eine Firma auswählen.")
+        return
+    df = lade_daten(firma)
+    if df.empty:
+        return
+    file_path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV Dateien", "*.csv")])
+    if file_path:
+        df.to_csv(file_path, index=False)
+        messagebox.showinfo("Export", f"Daten gespeichert unter:\n{file_path}")
+
+def export_excel():
+    firma = combo.get()
+    if not firma:
+        messagebox.showwarning("Fehler", "Bitte zuerst eine Firma auswählen.")
+        return
+    df = lade_daten(firma)
+    if df.empty:
+        return
+    file_path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel Dateien", "*.xlsx")])
+    if file_path:
+        df.to_excel(file_path, index=False)
+        messagebox.showinfo("Export", f"Daten gespeichert unter:\n{file_path}")
+
+# -----------------------------
+# Haupt-GUI
+# -----------------------------
+def main():
+    ensure_db()
+    auto_update_db()
+
+    root = tk.Tk()
+    root.title("📊 Aktien-Dashboard")
+    root.geometry("1200x700")
+
+    # Dropdown
+    frame_top = tk.Frame(root)
+    frame_top.pack(side=tk.TOP, fill=tk.X, padx=10, pady=10)
+
+    tk.Label(frame_top, text="Firma auswählen:", font=("Arial", 12)).pack(side=tk.LEFT, padx=5)
+
+    firmenliste = lade_firmen()
+    global combo
+    combo = ttk.Combobox(frame_top, values=firmenliste, state="readonly", font=("Arial", 12), width=30)
+    combo.pack(side=tk.LEFT, padx=5)
+    combo.bind("<<ComboboxSelected>>", firma_ausgewaehlt)
+
+    # Export Buttons
+    btn_frame = tk.Frame(root)
+    btn_frame.pack(side=tk.TOP, fill=tk.X, pady=10)
+
+    tk.Button(btn_frame, text="📷 Export PNG", command=export_png, bg="#d1e7dd").pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text="📑 Export CSV", command=export_csv, bg="#f8d7da").pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text="📊 Export Excel", command=export_excel, bg="#cff4fc").pack(side=tk.LEFT, padx=5)
+
+    # Plot Bereich
+    global plot_frame
+    plot_frame = tk.Frame(root)
+    plot_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+    # Tabelle mit Scrollbar
+    table_frame = tk.Frame(root)
+    table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+    global tree
+    columns = ("Datum", "Open", "High", "Low", "Close", "Volume")
+    tree = ttk.Treeview(table_frame, columns=columns, show="headings")
+    for col in columns:
+        tree.heading(col, text=col)
+        tree.column(col, anchor=tk.CENTER, stretch=True, width=100)
+    tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+    scrollbar.pack(side=tk.RIGHT, fill="y")
+    tree.configure(yscrollcommand=scrollbar.set)
+
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,382 @@
+# company_gui.py
+# Modern Centered Dashboard — Light/Blue <-> Dark/Purple modes
+# Requires: customtkinter, yfinance, matplotlib, pillow, requests, sqlite3 (stdlib)
+# Run: python company_gui.py
+
+import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import sqlite3
+import yfinance as yf
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+from datetime import datetime
+
+DB_FILE = "companies.db"
+CENTER_WIDTH = 600  # ~50% width target
+MAX_AUTOCOMPLETE = 80
+
+# -------------------------
+# Helper utilities
+# -------------------------
+def get_all_company_names():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT name FROM companies")
+    rows = c.fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+def clean_company_name(raw_name: str) -> str:
+    if not raw_name:
+        return "Unbekannt"
+    s = str(raw_name).strip()
+    suffixes = [" O.N.", " O.N", " N", " I", " L", " P", " A", " B", " NA O.N.", " NA O.N"]
+    for suf in suffixes:
+        if s.endswith(suf):
+            s = s[:-len(suf)].strip()
+    s = " ".join(s.split())
+    if s.endswith("."):
+        s = s[:-1]
+    return s
+
+def format_number(v):
+    if v is None:
+        return "Nicht offiziell veröffentlicht"
+    try:
+        if isinstance(v, (int, float)):
+            # large numbers get thousand separators
+            return f"{v:,.2f}"
+    except Exception:
+        pass
+    return str(v)
+
+# -------------------------
+# Main App
+# -------------------------
+class CompanyApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        # Theme colors
+        self.dark_bg = "#2b1238"    # deep purple-ish
+        self.light_bg = "#eaf6ff"   # very light blue
+
+        # App setup
+        self.title("📊 Company Dashboard")
+        self.geometry("1250x920")
+        ctk.set_appearance_mode("light")
+        ctk.set_default_color_theme("blue")
+
+        # Stored state
+        self.company_names = get_all_company_names()
+        self.last_symbol = None
+        self.last_fig = None
+        self.last_ticker = None
+
+        # Top area: mode switch
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(10,6))
+
+        self.mode_var = tk.BooleanVar(value=False)  # False = light, True = dark
+        self.mode_switch = ctk.CTkSwitch(top, text="Dark Mode (Purple)", variable=self.mode_var,
+                                         command=self.toggle_mode, onvalue=True, offvalue=False)
+        self.mode_switch.pack(side="right")
+
+        # Center area (50% width)
+        center = ctk.CTkFrame(self, corner_radius=12)
+        center.place(relx=0.5, rely=0.03, anchor="n")
+        center.configure(width=CENTER_WIDTH)
+        center.pack_propagate(False)
+        self.center = center
+
+        # Search label & entry
+        ctk.CTkLabel(center, text="🔎 Firma suchen", font=("Arial", 18, "bold")).pack(pady=(12,6))
+        self.search_var = tk.StringVar()
+        self.entry = ctk.CTkEntry(center, textvariable=self.search_var,
+                                  placeholder_text="Gib den Anfang des Firmennamens ein...",
+                                  width= CENTER_WIDTH - 60, height=40, corner_radius=12, font=("Arial", 14))
+        self.entry.pack(pady=(0,8))
+        self.entry.bind("<KeyRelease>", self.on_keyrelease)
+
+        # Autocomplete listbox inside a small frame with scrollbar
+        list_frame = ctk.CTkFrame(center, corner_radius=10, fg_color="white")
+        list_frame.pack(padx=6, pady=(0,10), fill="x")
+
+        self.listbox = tk.Listbox(list_frame, font=("Arial", 14), height=6,
+                                  bd=0, highlightthickness=0, activestyle="none")
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8,0), pady=8)
+        self.listbox.bind("<<ListboxSelect>>", self.on_select)
+
+        sb = tk.Scrollbar(list_frame, command=self.listbox.yview, width=14)
+        sb.pack(side="right", fill="y", pady=8)
+        self.listbox.config(yscrollcommand=sb.set)
+
+        # Info box below autocomplete (same width)
+        info_frame = ctk.CTkFrame(center, corner_radius=14, fg_color="white")
+        info_frame.pack(pady=(4,12), fill="x", padx=6)
+
+        self.info_title = ctk.CTkLabel(info_frame, text="Bitte Firma auswählen", font=("Arial", 18, "bold"))
+        self.info_title.pack(pady=(10, 6))
+
+        self.info_sub = ctk.CTkLabel(info_frame, text="", font=("Arial", 13))
+        self.info_sub.pack()
+
+        # large, non-editable financial text area (bigger font)
+        self.fin_text = ctk.CTkTextbox(info_frame, height=150, corner_radius=12, font=("Arial", 13))
+        self.fin_text.pack(fill="x", padx=12, pady=10)
+        self.fin_text.configure(state="disabled")
+
+        # Tabs for charts & overview (placed under center)
+        tabs_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tabs_frame.place(relx=0.5, rely=0.505, anchor="n")  # under center
+
+        self.tabs = ctk.CTkTabview(tabs_frame, width=920, height=380, corner_radius=12)
+        self.tabs.pack()
+
+        self.tab_3m = self.tabs.add("3 Monate")
+        self.tab_12m = self.tabs.add("12 Monate")
+        self.tab_fin = self.tabs.add("Finanzübersicht")
+
+        # Create containers inside tabs (for clean redraw)
+        self.chart_frames = {
+            "3 Monate": ctk.CTkFrame(self.tab_3m),
+            "12 Monate": ctk.CTkFrame(self.tab_12m),
+            "Finanzübersicht": ctk.CTkFrame(self.tab_fin)
+        }
+        for f in self.chart_frames.values():
+            f.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # Export buttons (centered below tabs)
+        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame.place(relx=0.5, rely=0.92, anchor="n")
+
+        ctk.CTkButton(btn_frame, text="📁 CSV Export", command=self.export_csv, width=140).grid(row=0, column=0, padx=8)
+        ctk.CTkButton(btn_frame, text="🖼 PNG Export", command=self.export_png, width=140).grid(row=0, column=1, padx=8)
+
+        # Footer
+        footer = ctk.CTkLabel(self, text="Designed by: Developers Group", font=("Arial", 12, "italic"))
+        footer.place(relx=0.5, rely=0.975, anchor="s")
+
+        # Apply initial mode
+        self.toggle_mode()
+
+    # -------------------------
+    # Theme switch
+    # -------------------------
+    def toggle_mode(self):
+        if self.mode_var.get():
+            ctk.set_appearance_mode("dark")
+            self.configure(bg=self.dark_bg)
+        else:
+            ctk.set_appearance_mode("light")
+            self.configure(bg=self.light_bg)
+
+    # -------------------------
+    # Search (starts-with only)
+    # -------------------------
+    def on_keyrelease(self, event):
+        q = (self.search_var.get() or "").strip().lower()
+        self.listbox.delete(0, tk.END)
+        if not q:
+            return
+        # startswith match only
+        matches = [n for n in self.company_names if n and n.lower().startswith(q)]
+        for name in matches[:MAX_AUTOCOMPLETE]:
+            self.listbox.insert(tk.END, name)
+
+    def on_select(self, evt):
+        if not self.listbox.curselection():
+            return
+        idx = self.listbox.curselection()[0]
+        name = self.listbox.get(idx)
+        self.search_var.set(name)
+        self.listbox.delete(0, tk.END)
+        self.show_company(name)
+
+    # -------------------------
+    # Show company details + charts
+    # -------------------------
+    def show_company(self, company_name):
+        # lookup ISIN from DB
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT isin FROM companies WHERE name = ?", (company_name,))
+        r = c.fetchone()
+        conn.close()
+        if not r:
+            messagebox.showerror("Fehler", f"Firma '{company_name}' nicht in DB.")
+            return
+
+        isin = r[0]
+        # Use ISIN as lookup for ticker — yfinance expects ticker symbols like 'ADS.DE' etc.
+        # Some ISINs won't map directly; we will try multiple lookups: ISIN -> name ticker fallback
+        # First try the isin string directly
+        ticker_obj = yf.Ticker(isin)
+        info = {}
+        try:
+            info = ticker_obj.info or {}
+        except Exception:
+            info = {}
+
+        # If info has no symbol, try searching by company_name (may map to symbol)
+        if not info.get("symbol"):
+            try:
+                alt = yf.Ticker(company_name)
+                info_alt = alt.info or {}
+                if info_alt.get("symbol"):
+                    ticker_obj = alt
+                    info = info_alt
+            except Exception:
+                pass
+
+        # Keep ticker reference for export/plots
+        self.last_ticker = ticker_obj
+        self.last_symbol = info.get("symbol") or isin
+
+        # Update info UI
+        name_pretty = clean_company_name(info.get("shortName") or company_name)
+        symbol = info.get("symbol") or self.last_symbol
+        price = info.get("regularMarketPrice") or info.get("currentPrice") or "N/A"
+        currency = info.get("currency") or "N/A"
+        mcap = info.get("marketCap")
+
+        self.info_title.configure(text=name_pretty)
+        self.info_sub.configure(text=f"{symbol}  •  {currency}  •  {price}")
+
+        self.fin_text.configure(state="normal")
+        self.fin_text.delete("1.0", "end")
+        self.fin_text.insert("end", f"🏢 Name: {name_pretty}\n", "title")
+        self.fin_text.insert("end", f"💹 Symbol: {symbol}\n")
+        self.fin_text.insert("end", f"💰 Währung: {currency}\n")
+        self.fin_text.insert("end", f"📈 Aktueller Preis: {price}\n")
+        self.fin_text.insert("end", f"🏦 Marktkapitalisierung: {format_number(mcap)}\n")
+        self.fin_text.configure(state="disabled")
+
+        # update charts and financial overview
+        self.update_charts_and_overview(ticker_obj, name_pretty)
+
+    # -------------------------
+    # Charts & overview
+    # -------------------------
+    def update_charts_and_overview(self, ticker_obj, pretty_name):
+        # clear frames
+        for f in self.chart_frames.values():
+            for w in f.winfo_children():
+                w.destroy()
+
+        # periods
+        periods = [("3 Monate", "3mo"), ("12 Monate", "1y")]
+        for tab_label, period in periods:
+            frame = self.chart_frames[tab_label]
+            fig, ax = plt.subplots(figsize=(9, 4))
+            # styling for modern look
+            if self.mode_var.get():  # dark
+                ax.set_facecolor("#2b1733")
+                fig.patch.set_facecolor("#241129")
+            else:
+                ax.set_facecolor("#f6fbff")
+                fig.patch.set_facecolor("#f0f6ff")
+
+            try:
+                hist = ticker_obj.history(period=period, auto_adjust=True)
+            except Exception:
+                hist = None
+
+            if hist is not None and not hist.empty:
+                ax.plot(hist.index, hist["Close"], linewidth=2.4)
+                ax.set_title(f"{pretty_name} — {tab_label}", fontsize=14, fontweight="bold")
+                ax.set_ylabel("Preis")
+                ax.set_xlabel("Datum")
+                ax.grid(alpha=0.3)
+            else:
+                ax.text(0.5, 0.5, "Keine Daten verfügbar", ha="center", va="center")
+                ax.axis("off")
+
+            fig.tight_layout()
+            canvas = FigureCanvasTkAgg(fig, master=frame)
+            canvas.get_tk_widget().pack(fill="both", expand=True)
+            canvas.draw()
+            self.last_fig = fig
+
+        # Financial overview tab
+        fo_frame = self.chart_frames["Finanzübersicht"]
+        for w in fo_frame.winfo_children():
+            w.destroy()
+
+        info = {}
+        try:
+            info = ticker_obj.info or {}
+        except Exception:
+            info = {}
+
+        if not info:
+            ctk.CTkLabel(fo_frame, text="Keine Finanzdaten verfügbar", font=("Arial", 14)).pack(pady=20)
+            return
+
+        metrics = {
+            "Umsatz": info.get("totalRevenue"),
+            "EPS (Gewinn/Aktie)": info.get("trailingEps"),
+            "KGV (PE Ratio)": info.get("trailingPE"),
+            "Free Cashflow": info.get("freeCashflow"),
+            "Debt/Equity": info.get("debtToEquity"),
+        }
+
+        # create two-column grid layout for cards
+        grid = ctk.CTkFrame(fo_frame, fg_color="transparent")
+        grid.pack(fill="both", expand=True, padx=12, pady=12)
+
+        r = 0; ccol = 0
+        for k, v in metrics.items():
+            card = ctk.CTkFrame(grid, corner_radius=10, fg_color="#ffffff" if not self.mode_var.get() else "#3a2540")
+            card.grid(row=r, column=ccol, padx=8, pady=8, sticky="nsew")
+            lbl_k = ctk.CTkLabel(card, text=k, font=("Arial", 13, "bold"))
+            lbl_k.pack(padx=10, pady=(10,4))
+            lbl_v = ctk.CTkLabel(card, text=format_number(v), font=("Arial", 13))
+            lbl_v.pack(padx=10, pady=(0,12))
+            ccol += 1
+            if ccol > 1:
+                ccol = 0
+                r += 1
+
+        # make columns expand evenly
+        grid.grid_columnconfigure(0, weight=1)
+        grid.grid_columnconfigure(1, weight=1)
+
+    # -------------------------
+    # Export helpers
+    # -------------------------
+    def export_csv(self):
+        if not self.last_symbol or not self.last_ticker:
+            messagebox.showwarning("Export CSV", "Bitte zuerst eine Firma auswählen.")
+            return
+        try:
+            hist = self.last_ticker.history(period="1y", auto_adjust=True)
+            if hist is None or hist.empty:
+                messagebox.showerror("Export CSV", "Keine Kursdaten vorhanden.")
+                return
+            file = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files","*.csv")])
+            if file:
+                hist.to_csv(file)
+                messagebox.showinfo("Export CSV", "CSV gespeichert.")
+        except Exception as e:
+            messagebox.showerror("Export CSV - Fehler", str(e))
+
+    def export_png(self):
+        if not self.last_fig:
+            messagebox.showwarning("Export PNG", "Kein Plot zum Exportieren.")
+            return
+        try:
+            file = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG files","*.png")])
+            if file:
+                self.last_fig.savefig(file, dpi=150, bbox_inches="tight")
+                messagebox.showinfo("Export PNG", "PNG gespeichert.")
+        except Exception as e:
+            messagebox.showerror("Export PNG - Fehler", str(e))
+
+# -------------------------
+# Run App
+# -------------------------
+if __name__ == "__main__":
+    app = CompanyApp()
+    app.mainloop()

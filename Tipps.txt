@@ -1,0 +1,3 @@
+Die GUI moderner machen (Blur-Effekt, Glass-Style)
+⭐ Buttons transparent oder neon machen
+⭐ Das Bild automatisch skalieren beim Fenstergrößenwechsel

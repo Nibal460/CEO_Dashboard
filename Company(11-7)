@@ -1,0 +1,257 @@
+# company_gui.py
+import sqlite3
+import yfinance as yf
+import tkinter as tk
+from tkinter import ttk
+from tkinter import scrolledtext
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = "companies.db"
+
+def get_all_company_names():
+    """Lädt alle Firmennamen aus der DB (Liste)."""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT name FROM companies")
+    names = [row[0] for row in c.fetchall()]
+    conn.close()
+    return names
+
+class ScrollableFrame(ttk.Frame):
+    """Hilfsklasse: ein Frame mit vertikaler Scrollbar."""
+    def __init__(self, container, *args, **kwargs):
+        super().__init__(container, *args, **kwargs)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bg="white")
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.scrollable_frame = ttk.Frame(self.canvas)
+
+        self.scrollable_frame.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        )
+
+        self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+        # Support für Mausrad-Scroll in Windows / Mac / Linux
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind_all("<Button-4>", self._on_mousewheel)  # Linux
+        self.canvas.bind_all("<Button-5>", self._on_mousewheel)  # Linux
+
+    def _on_mousewheel(self, event):
+        # Windows / Mac
+        if event.num == 5 or event.delta == -120:
+            self.canvas.yview_scroll(1, "units")
+        elif event.num == 4 or event.delta == 120:
+            self.canvas.yview_scroll(-1, "units")
+
+class CompanyApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Company Dashboard")
+        self.root.geometry("1100x900")
+        self.root.configure(bg="white")
+
+        # Haupt-Scrollbereich (damit die gesamte UI scrollbar ist)
+        outer = ScrollableFrame(self.root)
+        outer.pack(fill="both", expand=True)
+        self.main = outer.scrollable_frame
+
+        # Titel
+        title = tk.Label(self.main, text="📊 Firmen-Finanzdaten", font=("Segoe UI", 20, "bold"), bg="white", fg="black")
+        title.pack(pady=(12,8))
+
+        # Container für die zwei schmalen Boxen (zentriert)
+        top_container = tk.Frame(self.main, bg="white")
+        top_container.pack(fill="x", pady=(2,10))
+        # mittig platzieren: benutze padding links/rechts automatisch
+        top_inner = tk.Frame(top_container, bg="white")
+        top_inner.pack(anchor="center")
+
+        # Suchbox (25% Breite)
+        self.create_box_search(parent=top_inner)
+
+        # Ergebnisbox (25% Breite)
+        self.create_box_results(parent=top_inner)
+
+        # Finanzdaten (nicht editierbar)
+        self.financial_text = scrolledtext.ScrolledText(self.main, height=10, width=100, state="disabled",
+                                                        bg="#f6f7f8", fg="black", font=("Segoe UI", 10))
+        self.financial_text.pack(pady=(8,12), padx=20, fill="x")
+
+        # Notebook (Tabs) für größere Plots
+        style = ttk.Style()
+        style.theme_use('default')
+        style.configure('TNotebook.Tab', font=('Segoe UI', 10))
+
+        self.notebook = ttk.Notebook(self.main)
+        self.notebook.pack(expand=True, fill="both", padx=20, pady=(4,12))
+
+        # Drei Tabs: 1 Monat, 6 Monate, 12 Monate — jede mit größerer Figure
+        self.plot_frames = {}
+        for label, period in [("1 Monat", "1mo"), ("6 Monate", "6mo"), ("12 Monate", "1y")]:
+            frame = ttk.Frame(self.notebook)
+            self.notebook.add(frame, text=label)
+            fig, ax = plt.subplots(figsize=(12,6))  # breit & hoch
+            canvas = FigureCanvasTkAgg(fig, master=frame)
+            widget = canvas.get_tk_widget()
+            widget.pack(fill="both", expand=True)
+            self.plot_frames[label] = (fig, ax, canvas, period)
+
+        # Footer
+        footer = tk.Label(self.main, text="Designed by: Developers Group", font=("Segoe UI", 10, "italic"),
+                          bg="white", fg="gray")
+        footer.pack(pady=(8,20))
+
+        # Firma-Liste laden
+        self.company_names = get_all_company_names()
+
+    def create_rounded_rect_canvas(self, parent, width, height, radius=12, fill="#f6f7f8", outline="#d0d0d0"):
+        """Erstellt ein Canvas mit 'abgerundeter' Box (durch Kombination von Rechtecken und Ecken)."""
+        c = tk.Canvas(parent, width=width, height=height, bg="white", highlightthickness=0)
+        # Mittleres Rechteck
+        c.create_rectangle(radius, 0, width-radius, height, fill=fill, outline=outline, width=1)
+        c.create_rectangle(0, radius, width, height-radius, fill=fill, outline=outline, width=1)
+        # Ecken als Ovale
+        c.create_oval(0, 0, radius*2, radius*2, fill=fill, outline=outline, width=1)
+        c.create_oval(width-radius*2, 0, width, radius*2, fill=fill, outline=outline, width=1)
+        c.create_oval(0, height-radius*2, radius*2, height, fill=fill, outline=outline, width=1)
+        c.create_oval(width-radius*2, height-radius*2, width, height, fill=fill, outline=outline, width=1)
+        return c
+
+    def create_box_search(self, parent):
+        # Breite 25% des Fensters (ungefähr)
+        screen_w = self.root.winfo_screenwidth()
+        box_w = int(screen_w * 0.25)
+        box_h = 90
+        canvas = self.create_rounded_rect_canvas(parent, width=box_w, height=box_h)
+        canvas.pack(side="left", padx=10, pady=6)
+        # Titel
+        canvas.create_text(box_w//2, 18, text="🔍 Firma suchen:", font=("Segoe UI", 11, "bold"), fill="black")
+        # Entry zentriert
+        self.search_var = tk.StringVar()
+        entry = ttk.Entry(canvas, textvariable=self.search_var, width=30)
+        canvas.create_window(box_w//2, box_h//2 + 6, window=entry)
+        entry.bind("<KeyRelease>", self.on_keyrelease)
+        # Hinweis
+        canvas.create_text(box_w//2, box_h-12, text="(nur Firmenname — Autocomplete startet mit Eingabe)", font=("Segoe UI", 8), fill="gray")
+
+    def create_box_results(self, parent):
+        screen_w = self.root.winfo_screenwidth()
+        box_w = int(screen_w * 0.25)
+        box_h = 230
+        canvas = self.create_rounded_rect_canvas(parent, width=box_w, height=box_h)
+        canvas.pack(side="left", padx=10, pady=6)
+        canvas.create_text(box_w//2, 18, text="📋 Ergebnisse:", font=("Segoe UI", 11, "bold"), fill="black")
+
+        # Listbox + scrollbar in Frame
+        list_frame = tk.Frame(canvas, bg="#f6f7f8")
+        listbox = tk.Listbox(list_frame, width=40, height=10)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=listbox.yview)
+        listbox.config(yscrollcommand=scrollbar.set)
+        listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        canvas.create_window(box_w//2, box_h//2 + 10, window=list_frame)
+
+        listbox.bind("<<ListboxSelect>>", self.on_listbox_select)
+        self.listbox = listbox
+
+    def on_keyrelease(self, event):
+        value = self.search_var.get()
+        self.listbox.delete(0, tk.END)
+        if not value:
+            return
+        value_lower = value.lower()
+        # nur Firmen, deren Name MIT dem Eingabewert beginnt
+        matches = [n for n in self.company_names if n and n.lower().startswith(value_lower)]
+        # Sortiere für bessere UX (alphabetisch)
+        matches.sort()
+        for name in matches:
+            self.listbox.insert(tk.END, name)
+
+    def on_listbox_select(self, event):
+        if not self.listbox.curselection():
+            return
+        index = self.listbox.curselection()[0]
+        name = self.listbox.get(index)
+        # setze Eingabefeld
+        self.search_var.set(name)
+        # leere listbox (optional)
+        self.listbox.delete(0, tk.END)
+        self.show_financials(name)
+
+    def show_financials(self, name):
+        # DB lookup (ISIN speichern wir in companies DB)
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        # manche DBs speichern 'isin' oder 'ticker' — wir versuchen beides
+        c.execute("PRAGMA table_info(companies)")
+        cols = [r[1].lower() for r in c.fetchall()]
+        if 'isin' in cols:
+            c.execute("SELECT isin FROM companies WHERE name=?", (name,))
+        elif 'ticker' in cols:
+            c.execute("SELECT ticker FROM companies WHERE name=?", (name,))
+        else:
+            # kein Feld gefunden
+            conn.close()
+            self._set_financial_text(f"❌ DB enthält weder 'isin' noch 'ticker' für {name}.\n")
+            return
+
+        row = c.fetchone()
+        conn.close()
+
+        if not row:
+            self._set_financial_text(f"❌ Keine Firma gefunden für '{name}' in DB.\n")
+            return
+
+        identifier = row[0]
+
+        try:
+            ticker = yf.Ticker(identifier)
+            info = ticker.info or {}
+
+            # Baue Text (lesbar)
+            data_text = (
+                f"Name: {info.get('shortName', name)}\n"
+                f"Symbol: {info.get('symbol', identifier)}\n"
+                f"Währung: {info.get('currency', 'N/A')}\n"
+                f"Aktueller Preis: {info.get('currentPrice', 'N/A')}\n"
+                f"Marktkapitalisierung: {info.get('marketCap', 'N/A')}\n"
+                f"Branche: {info.get('industry', 'N/A')}\n"
+                f"{'-'*60}\n"
+            )
+            # Zeige in Nicht-editierbarem Feld
+            self._set_financial_text(data_text)
+
+            # Plots für jeden Tab aktualisieren (große Plots)
+            for tab_label, (fig, ax, canvas, period) in self.plot_frames.items():
+                ax.clear()
+                hist = ticker.history(period=period)
+                if hist is not None and not hist.empty:
+                    ax.plot(hist.index, hist['Close'], linewidth=1.5)
+                    ax.set_title(f"{name} — {tab_label}")
+                    ax.set_xlabel("Datum")
+                    ax.set_ylabel("Preis")
+                    ax.grid(True, linestyle="--", alpha=0.6)
+                else:
+                    ax.text(0.5, 0.5, "Keine Kursdaten verfügbar", ha="center", va="center")
+                canvas.draw()
+
+        except Exception as e:
+            self._set_financial_text(f"❌ Konnte keine Finanzdaten für {name} laden.\nFehler: {e}\n")
+
+    def _set_financial_text(self, text):
+        self.financial_text.config(state="normal")
+        self.financial_text.delete(1.0, tk.END)
+        self.financial_text.insert(tk.END, text)
+        self.financial_text.config(state="disabled")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = CompanyApp(root)
+    root.mainloop()
